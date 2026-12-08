@@ -156,3 +156,5 @@ PyPI lockfiles on POSIX systems only.
 ## License
 
 [MIT](LICENSE) © 2026 Reg Saddler.
+
+[Difference Theory](https://differencetheory.com/) · [Boundary Snapshot 01](https://differencetheory.com/boundary-snapshot-01/)
