@@ -14,10 +14,13 @@ import osv_threat_delta.core as threat_delta_module
 from osv_threat_delta.core import (
     LockedPackage,
     OSV_ENDPOINT,
+    OSV_VULN_ENDPOINT,
     build_osv_request,
     compare_reports,
     compile_report,
     fetch_osv_batch,
+    fetch_osv_vulnerability,
+    format_markdown,
     normalize_osv_response,
     parse_requirements_lock,
     scan_lock,
@@ -49,7 +52,12 @@ def _response(*, finding: bool = True) -> bytes:
         "affected": [
             {
                 "package": {"ecosystem": "PyPI", "name": "demo-pkg"},
-                "ranges": [{"events": [{"introduced": "0"}, {"fixed": "1.2.4"}]}],
+                "ranges": [
+                    {
+                        "type": "ECOSYSTEM",
+                        "events": [{"introduced": "0"}, {"fixed": "1.2.4"}],
+                    }
+                ],
             }
         ],
     }
@@ -93,13 +101,58 @@ class FakeResponse:
 
 
 class FakeOpener:
-    def __init__(self, response: FakeResponse):
-        self.response = response
+    def __init__(self, response: FakeResponse | list[FakeResponse]):
+        self.responses = response if isinstance(response, list) else [response]
         self.request = None
+        self.requests = []
 
     def open(self, req, timeout):
         self.request = req
-        return self.response
+        self.requests.append(req)
+        if not self.responses:
+            raise AssertionError("unexpected network request")
+        return self.responses.pop(0)
+
+
+def _stub_response(*, next_page_token: str = "") -> bytes:
+    first = {
+        "vulns": [
+            {"id": "GHSA-demo-1234-5678", "modified": "2026-10-22T01:02:03Z"},
+            {"id": "GHSA-withdrawn-1234", "modified": "2026-10-22T01:02:03Z"},
+        ]
+    }
+    if next_page_token:
+        first["next_page_token"] = next_page_token
+    return json.dumps({"results": [first, {}]}).encode()
+
+
+def _hydrated_response(vulnerability_id: str, *, withdrawn: bool = False) -> bytes:
+    package = "safe" if withdrawn else "demo-pkg"
+    payload = {
+        "id": vulnerability_id,
+        "aliases": ["CVE-2026-9999"],
+        "published": "2026-10-20T00:00:00Z",
+        "modified": "2026-10-22T01:02:03Z",
+        "summary": "Hydrated vulnerability",
+        "affected": [
+            {
+                "package": {"ecosystem": "PyPI", "name": package},
+                "ranges": [
+                    {
+                        "type": "ECOSYSTEM",
+                        "events": [{"introduced": "0"}, {"fixed": "9.9.9"}],
+                    },
+                    {
+                        "type": "GIT",
+                        "events": [{"introduced": "0"}, {"fixed": "a" * 40}],
+                    },
+                ],
+            }
+        ],
+    }
+    if withdrawn:
+        payload["withdrawn"] = "2026-10-24T00:00:00Z"
+    return json.dumps(payload).encode()
 
 
 class ThreatDeltaTests(unittest.TestCase):
@@ -137,6 +190,38 @@ class ThreatDeltaTests(unittest.TestCase):
             path.write_text(duplicate, encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "duplicate hash"):
                 parse_requirements_lock(path)
+
+    def test_lock_parser_accepts_hash_pinned_extras_and_one_character_version(self) -> None:
+        lock_text = (
+            "requests[socks]==1 \\\n"
+            f"    --hash=sha256:{'a' * 64}\n"
+            "uvicorn[standard]==0.30.0 \\\n"
+            f"    --hash=sha256:{'b' * 64}\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "requirements.lock"
+            path.write_text(lock_text, encoding="utf-8")
+            packages, _ = parse_requirements_lock(path)
+        self.assertEqual(
+            [(package.name, package.version) for package in packages],
+            [("requests", "1"), ("uvicorn", "0.30.0")],
+        )
+
+    def test_lock_parser_rejects_symlink_and_oversized_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "target.lock"
+            target.write_text(_lock_text(), encoding="utf-8")
+            linked = root / "requirements.lock"
+            linked.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, "must not be a symlink"):
+                parse_requirements_lock(linked)
+
+            oversized = root / "oversized.lock"
+            oversized.write_bytes(b"x" * 65)
+            with patch.object(threat_delta_module, "MAX_LOCK_BYTES", 64):
+                with self.assertRaisesRegex(ValueError, "bounded size limit"):
+                    parse_requirements_lock(oversized)
 
     def test_dns_guard_rejects_mixed_public_and_private_answers(self) -> None:
         rows = [
@@ -203,6 +288,16 @@ class ThreatDeltaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "content encoding"):
             fetch_osv_batch(b"{}", opener=FakeOpener(response))
 
+    def test_hydration_transport_fails_closed_on_http_error(self) -> None:
+        vulnerability_id = "GHSA-demo-1234-5678"
+        response = FakeResponse(
+            b"{}",
+            url=f"{OSV_VULN_ENDPOINT}{vulnerability_id}",
+            status=503,
+        )
+        with self.assertRaisesRegex(ValueError, "HTTP 503"):
+            fetch_osv_vulnerability(vulnerability_id, opener=FakeOpener(response))
+
     def test_response_normalization_extracts_fix_and_hashes_finding(self) -> None:
         packages = (
             LockedPackage("demo-pkg", "1.2.3", ("a" * 64,)),
@@ -224,6 +319,74 @@ class ThreatDeltaTests(unittest.TestCase):
             normalize_osv_response(
                 b'{"results":[{}],"results":[{"vulns":[]}]}', packages
             )
+
+    def test_response_normalization_rejects_unconsumed_page_token(self) -> None:
+        packages = (
+            LockedPackage("demo-pkg", "1.2.3", ("a" * 64,)),
+            LockedPackage("safe", "2.0", ("b" * 64,)),
+        )
+        with self.assertRaisesRegex(ValueError, "next_page_token"):
+            normalize_osv_response(_stub_response(next_page_token="more"), packages)
+
+    def test_response_normalization_allows_many_cross_ecosystem_affected_rows(self) -> None:
+        packages = (LockedPackage("demo-pkg", "1.2.3", ("a" * 64,)),)
+        non_pypi = [
+            {
+                "package": {"ecosystem": "npm", "name": f"other-{index}"},
+                "ranges": [{"events": [{"introduced": "0"}]}],
+            }
+            for index in range(300)
+        ]
+        pypi = {
+            "package": {"ecosystem": "PyPI", "name": "demo-pkg"},
+            "ranges": [
+                {"events": [{"introduced": "0"}, {"fixed": "2.0"}]},
+                {"events": [{"introduced": "3.0"}, {"fixed": "3.1"}]},
+            ],
+        }
+        raw = json.dumps(
+            {
+                "results": [
+                    {
+                        "vulns": [
+                            {
+                                "id": "GHSA-many-affected",
+                                "summary": "Cross-ecosystem record",
+                                "affected": [*non_pypi, pypi],
+                            }
+                        ]
+                    }
+                ]
+            }
+        ).encode()
+        findings = normalize_osv_response(raw, packages)
+        self.assertEqual(findings[0]["fix_versions"], ["2.0", "3.1"])
+
+    def test_fix_versions_ignore_git_commit_ranges(self) -> None:
+        packages = (
+            LockedPackage("demo-pkg", "1.2.3", ("a" * 64,)),
+            LockedPackage("safe", "2.0", ("b" * 64,)),
+        )
+        findings = normalize_osv_response(
+            json.dumps(
+                {
+                    "results": [
+                        {
+                            "vulns": [
+                                json.loads(
+                                    _hydrated_response(
+                                        "GHSA-demo-1234-5678"
+                                    ).decode()
+                                )
+                            ]
+                        },
+                        {},
+                    ]
+                }
+            ).encode(),
+            packages,
+        )
+        self.assertEqual(findings[0]["fix_versions"], ["9.9.9"])
 
     def test_cli_rejects_lock_outside_repository_for_verify(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -277,6 +440,107 @@ class ThreatDeltaTests(unittest.TestCase):
         self.assertEqual(delta["baseline"], "LOCK_CHANGED")
         self.assertTrue(delta["notify"])
 
+    def test_lock_change_preserves_existing_finding_identity_and_package_delta(self) -> None:
+        finding = {
+            "package": "demo-pkg",
+            "id": "CVE-1",
+            "finding_sha256": "same",
+            "withdrawn": "",
+        }
+        previous = {
+            "version": "osv-threat-delta-v2",
+            "inventory": {
+                "lock_sha256": "old-lock",
+                "packages": [{"name": "demo-pkg", "version": "1.0"}],
+            },
+            "findings": [finding],
+        }
+        packages = (LockedPackage("demo-pkg", "2.0", ("a" * 64,)),)
+        delta = compare_reports([finding], previous, "new-lock", packages)
+        self.assertEqual(delta["baseline"], "LOCK_CHANGED")
+        self.assertEqual(delta["new"], [])
+        self.assertEqual(
+            delta["package_delta"]["upgraded"],
+            [{"name": "demo-pkg", "from": "1.0", "to": "2.0"}],
+        )
+        self.assertTrue(delta["notify"])
+
+    def test_markdown_and_verify_summary_include_actionable_receipts(self) -> None:
+        with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
+            root = Path(repository)
+            lock = self._lock(root)
+            state_path = Path(state)
+            report = scan_lock(
+                root=root,
+                lock_path=lock,
+                state_dir=state_path,
+                opener=FakeOpener(FakeResponse(_response())),
+                observed_at="2026-10-23T12:00:00Z",
+            )
+            markdown = format_markdown(report)
+            self.assertIn("| Delta | Package | Version | ID / CVE |", markdown)
+            self.assertIn("GHSA-demo-1234-5678 / CVE-2026-1234", markdown)
+            with io.StringIO() as output, patch("sys.stdout", output):
+                result = threat_delta_main(
+                    [
+                        "verify",
+                        "--root",
+                        str(root),
+                        "--lock",
+                        "requirements.lock",
+                        "--state-dir",
+                        str(state_path),
+                        "--format",
+                        "summary",
+                    ]
+                )
+                summary = output.getvalue()
+            with io.StringIO() as output, patch("sys.stdout", output):
+                markdown_result = threat_delta_main(
+                    [
+                        "verify",
+                        "--root",
+                        str(root),
+                        "--lock",
+                        "requirements.lock",
+                        "--state-dir",
+                        str(state_path),
+                        "--format",
+                        "markdown",
+                    ]
+                )
+                verified_markdown = output.getvalue()
+            report["state"] = "FORGED"
+            (state_path / "current.json").write_text(
+                json.dumps(report), encoding="utf-8"
+            )
+            with io.StringIO() as output, patch("sys.stdout", output):
+                failed_result = threat_delta_main(
+                    [
+                        "verify",
+                        "--root",
+                        str(root),
+                        "--lock",
+                        "requirements.lock",
+                        "--state-dir",
+                        str(state_path),
+                        "--format",
+                        "summary",
+                    ]
+                )
+                failed_summary = output.getvalue()
+        self.assertEqual(result, 0)
+        self.assertEqual(markdown_result, 0)
+        self.assertIn("THREAT_DELTA_AUDIT: PASS_BOUNDED", summary)
+        self.assertIn("report_sha256=", summary)
+        self.assertIn("hydrated_count=0 findings=1", summary)
+        self.assertIn("**Verification:** `PASS_BOUNDED`", verified_markdown)
+        self.assertIn("| Delta | Package | Version | ID / CVE |", verified_markdown)
+        self.assertEqual(failed_result, 1)
+        self.assertIn("THREAT_DELTA_AUDIT: HOLD_INTEGRITY", failed_summary)
+        self.assertRegex(failed_summary, r"lock_sha256=[0-9a-f]{64}")
+        self.assertRegex(failed_summary, r"response_sha256=[0-9a-f]{64}")
+
     def test_scan_writes_private_state_outside_repo_and_verifies(self) -> None:
         with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
             root = Path(repository)
@@ -297,6 +561,226 @@ class ThreatDeltaTests(unittest.TestCase):
             self.assertEqual(report["state"], "NO_KNOWN_APPLICABLE_FINDINGS_AT_QUERY_TIME")
             self.assertTrue(audit["passed"])
             self.assertFalse(report["authority"]["remediation_allowed"])
+
+    def test_querybatch_stubs_hydrate_and_verify_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
+            root = Path(repository)
+            lock = self._lock(root)
+            opener = FakeOpener(
+                [
+                    FakeResponse(_stub_response()),
+                    FakeResponse(
+                        _hydrated_response("GHSA-demo-1234-5678"),
+                        url=f"{OSV_VULN_ENDPOINT}GHSA-demo-1234-5678",
+                    ),
+                    FakeResponse(
+                        _hydrated_response("GHSA-withdrawn-1234", withdrawn=True),
+                        url=f"{OSV_VULN_ENDPOINT}GHSA-withdrawn-1234",
+                    ),
+                ]
+            )
+            report = scan_lock(
+                root=root,
+                lock_path=lock,
+                state_dir=Path(state),
+                opener=opener,
+                observed_at="2026-10-23T12:00:00Z",
+            )
+            audit = verify_report(
+                report_path=Path(state) / "current.json",
+                raw_dir=Path(state) / "raw",
+                lock_path=lock,
+            )
+        self.assertTrue(audit["passed"])
+        self.assertEqual(audit["hydrated_count"], 2)
+        self.assertEqual(report["result"]["active_finding_count"], 1)
+        active = next(item for item in report["findings"] if not item["withdrawn"])
+        withdrawn = next(item for item in report["findings"] if item["withdrawn"])
+        self.assertEqual(active["aliases"], ["CVE-2026-9999"])
+        self.assertEqual(active["fix_versions"], ["9.9.9"])
+        self.assertEqual(withdrawn["withdrawn"], "2026-10-24T00:00:00Z")
+        self.assertEqual([req.get_method() for req in opener.requests], ["POST", "GET", "GET"])
+
+    def test_partial_batch_record_without_affected_data_is_hydrated(self) -> None:
+        with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
+            root = Path(repository)
+            lock = self._lock(root)
+            partial = json.dumps(
+                {
+                    "results": [
+                        {
+                            "vulns": [
+                                {
+                                    "id": "GHSA-demo-1234-5678",
+                                    "summary": "Partial batch row",
+                                }
+                            ]
+                        },
+                        {},
+                    ]
+                }
+            ).encode()
+            opener = FakeOpener(
+                [
+                    FakeResponse(partial),
+                    FakeResponse(
+                        _hydrated_response("GHSA-demo-1234-5678"),
+                        url=f"{OSV_VULN_ENDPOINT}GHSA-demo-1234-5678",
+                    ),
+                ]
+            )
+            report = scan_lock(
+                root=root,
+                lock_path=lock,
+                state_dir=Path(state),
+                opener=opener,
+            )
+        self.assertEqual(len(report["source"]["hydrated_vulns"]), 1)
+        self.assertEqual(report["findings"][0]["fix_versions"], ["9.9.9"])
+
+    def test_version_one_state_upgrades_without_relabeling_existing_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
+            root = Path(repository)
+            lock = self._lock(root)
+            state_path = Path(state)
+            legacy = scan_lock(
+                root=root,
+                lock_path=lock,
+                state_dir=state_path,
+                opener=FakeOpener(FakeResponse(_response())),
+                observed_at="2026-10-23T12:00:00Z",
+            )
+            legacy["version"] = "osv-threat-delta-v1"
+            legacy["inventory"].pop("packages")
+            legacy["source"].pop("hydrated_vulns")
+            legacy["delta"].pop("package_delta")
+            legacy["report_sha256"] = _report_hash(legacy)
+            (state_path / "current.json").write_text(
+                json.dumps(legacy), encoding="utf-8"
+            )
+
+            upgraded = scan_lock(
+                root=root,
+                lock_path=lock,
+                state_dir=state_path,
+                opener=FakeOpener(FakeResponse(_response())),
+                observed_at="2026-10-23T13:00:00Z",
+            )
+            audit = verify_report(
+                report_path=state_path / "current.json",
+                raw_dir=state_path / "raw",
+                lock_path=lock,
+                previous_report_path=state_path / "previous.json",
+            )
+        self.assertEqual(upgraded["version"], "osv-threat-delta-v2")
+        self.assertEqual(upgraded["delta"]["new"], [])
+        self.assertFalse(upgraded["delta"]["package_delta"]["complete"])
+        self.assertTrue(audit["passed"])
+
+    def test_verifier_rejects_tampered_hydrated_advisory(self) -> None:
+        with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
+            root = Path(repository)
+            lock = self._lock(root)
+            state_path = Path(state)
+            report = scan_lock(
+                root=root,
+                lock_path=lock,
+                state_dir=state_path,
+                opener=FakeOpener(
+                    [
+                        FakeResponse(_stub_response()),
+                        FakeResponse(
+                            _hydrated_response("GHSA-demo-1234-5678"),
+                            url=f"{OSV_VULN_ENDPOINT}GHSA-demo-1234-5678",
+                        ),
+                        FakeResponse(
+                            _hydrated_response("GHSA-withdrawn-1234", withdrawn=True),
+                            url=f"{OSV_VULN_ENDPOINT}GHSA-withdrawn-1234",
+                        ),
+                    ]
+                ),
+            )
+            binding = report["source"]["hydrated_vulns"][0]
+            (state_path / "raw" / f"{binding['response_sha256']}.json").write_bytes(b"{}")
+            audit = verify_report(
+                report_path=state_path / "current.json",
+                raw_dir=state_path / "raw",
+                lock_path=lock,
+            )
+        self.assertFalse(audit["passed"])
+        self.assertTrue(
+            any(
+                "hydrated OSV response hash mismatch" in error
+                for error in audit["errors"]
+            )
+        )
+
+    def test_verifier_rejects_missing_hydrated_advisory(self) -> None:
+        with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
+            root = Path(repository)
+            lock = self._lock(root)
+            state_path = Path(state)
+            report = scan_lock(
+                root=root,
+                lock_path=lock,
+                state_dir=state_path,
+                opener=FakeOpener(
+                    [
+                        FakeResponse(_stub_response()),
+                        FakeResponse(
+                            _hydrated_response("GHSA-demo-1234-5678"),
+                            url=f"{OSV_VULN_ENDPOINT}GHSA-demo-1234-5678",
+                        ),
+                        FakeResponse(
+                            _hydrated_response("GHSA-withdrawn-1234", withdrawn=True),
+                            url=f"{OSV_VULN_ENDPOINT}GHSA-withdrawn-1234",
+                        ),
+                    ]
+                ),
+            )
+            binding = report["source"]["hydrated_vulns"][0]
+            (state_path / "raw" / f"{binding['response_sha256']}.json").unlink()
+            audit = verify_report(
+                report_path=state_path / "current.json",
+                raw_dir=state_path / "raw",
+                lock_path=lock,
+            )
+        self.assertFalse(audit["passed"])
+
+    def test_hydration_rejects_path_confusion_and_mismatched_payload_id(self) -> None:
+        with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
+            root = Path(repository)
+            lock = self._lock(root)
+            path_confused = json.dumps(
+                {"results": [{"vulns": [{"id": "GHSA-..-escape"}]}, {}]}
+            ).encode()
+            with self.assertRaisesRegex(ValueError, "invalid identifier"):
+                scan_lock(
+                    root=root,
+                    lock_path=lock,
+                    state_dir=Path(state) / "path-confused",
+                    opener=FakeOpener(FakeResponse(path_confused)),
+                )
+
+            stub = json.dumps(
+                {"results": [{"vulns": [{"id": "GHSA-demo-1234-5678"}]}, {}]}
+            ).encode()
+            mismatched = _hydrated_response("GHSA-other-1234-5678")
+            with self.assertRaisesRegex(ValueError, "id differs"):
+                scan_lock(
+                    root=root,
+                    lock_path=lock,
+                    state_dir=Path(state) / "mismatch",
+                    opener=FakeOpener(
+                        [
+                            FakeResponse(stub),
+                            FakeResponse(
+                                mismatched,
+                                url=f"{OSV_VULN_ENDPOINT}GHSA-demo-1234-5678",
+                            ),
+                        ]
+                    ),
+                )
 
     def test_scan_rejects_runtime_state_inside_repository(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

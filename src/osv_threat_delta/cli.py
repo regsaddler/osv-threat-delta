@@ -5,7 +5,14 @@ import json
 from pathlib import Path
 from typing import Optional, Sequence
 
-from .core import scan_lock, summarize, verify_report
+from .core import (
+    format_audit_summary,
+    format_markdown,
+    load_verified_report,
+    scan_lock,
+    summarize,
+    verify_report,
+)
 
 
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "osv-threat-delta"
@@ -21,7 +28,9 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--root", default=".")
     scan.add_argument("--lock", default="requirements.lock")
     scan.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
-    scan.add_argument("--format", choices=("summary", "json"), default="summary")
+    scan.add_argument(
+        "--format", choices=("summary", "json", "markdown"), default="summary"
+    )
     scan.add_argument(
         "--fail-on-findings",
         action="store_true",
@@ -32,7 +41,9 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--root", default=".")
     verify.add_argument("--lock", default="requirements.lock")
     verify.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR))
-    verify.add_argument("--format", choices=("summary", "json"), default="summary")
+    verify.add_argument(
+        "--format", choices=("summary", "json", "markdown"), default="summary"
+    )
     return parser
 
 
@@ -40,7 +51,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
-    lock_path = (root / args.lock).resolve()
+    lock_path = (root / args.lock).absolute()
     state_dir = Path(args.state_dir).expanduser().resolve()
     try:
         try:
@@ -51,6 +62,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             report = scan_lock(root=root, lock_path=lock_path, state_dir=state_dir)
             if args.format == "json":
                 print(json.dumps(report, indent=2, sort_keys=True))
+            elif args.format == "markdown":
+                print(format_markdown(report))
             else:
                 print(summarize(report))
                 print(f"report={state_dir / 'current.json'}")
@@ -66,10 +79,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         if args.format == "json":
             print(json.dumps(audit, indent=2, sort_keys=True))
+        elif args.format == "markdown":
+            if audit["passed"]:
+                report = load_verified_report(
+                    state_dir / "current.json",
+                    expected_sha256=audit["report_sha256"],
+                )
+                print(format_markdown(report, audit))
+            else:
+                print("# OSV Threat Delta Verification\n")
+                print("```text")
+                print(format_audit_summary(audit))
+                print("```")
         else:
-            print(f"THREAT_DELTA_AUDIT: {audit['status']}")
-            for issue in audit["errors"]:
-                print(f"- {issue}")
+            print(format_audit_summary(audit))
         return 0 if audit["passed"] else 1
     except (OSError, ValueError) as exc:
         print(f"THREAT_DELTA: UNAVAILABLE reason={exc}")

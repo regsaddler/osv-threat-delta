@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -13,24 +14,31 @@ import stat as stat_module
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Dict, Iterator, Mapping, Sequence, Tuple
 from urllib import error, request
+from urllib.parse import quote
 
 from .filesystem import atomic_write_text, ensure_private_directory
 from .network import PinnedPublicHTTPSHandler
 
 
-THREAT_DELTA_VERSION = "osv-threat-delta-v1"
-SUPPORTED_PREVIOUS_VERSIONS = frozenset((THREAT_DELTA_VERSION,))
+THREAT_DELTA_VERSION = "osv-threat-delta-v2"
+SUPPORTED_PREVIOUS_VERSIONS = frozenset(
+    ("osv-threat-delta-v1", THREAT_DELTA_VERSION)
+)
 OSV_ENDPOINT = "https://api.osv.dev/v1/querybatch"
+OSV_VULN_ENDPOINT = "https://api.osv.dev/v1/vulns/"
 MAX_LOCK_BYTES = 2_000_000
 MAX_PACKAGES = 1_024
 MAX_REQUEST_BYTES = 1_000_000
 MAX_RESPONSE_BYTES = 8_000_000
+MAX_HYDRATED_VULNS = 1_024
+MAX_HYDRATED_BYTES = 64_000_000
 MAX_REPORT_BYTES = 32_000_000
 MAX_SUMMARY_CHARACTERS = 2_000
 MAX_ALIASES = 64
 MAX_FIX_VERSIONS = 64
 _PACKAGE_RE = re.compile(
-    r"^([A-Za-z0-9][A-Za-z0-9._-]*)=="
+    r"^([A-Za-z0-9][A-Za-z0-9._-]*)"
+    r"(?:\[[A-Za-z0-9][A-Za-z0-9._-]*(?:,[A-Za-z0-9][A-Za-z0-9._-]*)*\])?=="
     r"([A-Za-z0-9](?:[A-Za-z0-9.!+_-]*[A-Za-z0-9])?)\s+\\$"
 )
 _HASH_LINE_RE = re.compile(r"^\s+--hash=sha256:([0-9a-f]{64})(?:\s+\\)?$")
@@ -138,7 +146,12 @@ def _read_file_no_symlinks(path: Path, *, maximum: int, label: str) -> bytes:
         flags = os.O_RDONLY | os.O_NOFOLLOW
         if hasattr(os, "O_CLOEXEC"):
             flags |= os.O_CLOEXEC
-        file_fd = os.open(target.name, flags, dir_fd=parent_fd)
+        try:
+            file_fd = os.open(target.name, flags, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"{label} must not be a symlink") from exc
+            raise
         if not stat_module.S_ISREG(os.fstat(file_fd).st_mode):
             raise ValueError(f"{label} is not a regular file")
         with os.fdopen(file_fd, "rb") as handle:
@@ -223,9 +236,16 @@ def _normalized_timestamp(value: str, label: str) -> str:
 
 
 def parse_requirements_lock(path: Path) -> Tuple[Tuple[LockedPackage, ...], str]:
-    raw = path.read_bytes()
-    if len(raw) > MAX_LOCK_BYTES:
-        raise ValueError("requirements lock exceeds the bounded size limit")
+    lexical_path = _absolute_lexical_path(path)
+    # macOS exposes trusted system aliases such as /var -> /private/var. Resolve
+    # the existing parent, but retain and open the final lockfile leaf with
+    # O_NOFOLLOW so a symlinked requirements.lock is still rejected.
+    safe_path = lexical_path.parent.resolve(strict=True) / lexical_path.name
+    raw = _read_file_no_symlinks(
+        safe_path,
+        maximum=MAX_LOCK_BYTES,
+        label="requirements lock",
+    )
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -316,7 +336,7 @@ def fetch_osv_batch(
             "Accept": "application/json",
             "Accept-Encoding": "identity",
             "Content-Type": "application/json",
-            "User-Agent": "osv-threat-delta/0.1.0",
+            "User-Agent": "osv-threat-delta/0.2.0",
         },
     )
     with active_opener.open(req, timeout=timeout_seconds) as response:
@@ -349,6 +369,141 @@ def fetch_osv_batch(
     return raw
 
 
+def _validated_vulnerability_id(value: Any) -> str:
+    vulnerability_id = _bounded_string(value, "OSV id", maximum=128)
+    if ".." in vulnerability_id or not _ID_RE.fullmatch(vulnerability_id):
+        raise ValueError("OSV id has an invalid identifier")
+    encoded = quote(vulnerability_id, safe="._:-")
+    if encoded != vulnerability_id:
+        raise ValueError("OSV id is not path-safe")
+    return vulnerability_id
+
+
+def fetch_osv_vulnerability(
+    vulnerability_id: str,
+    *,
+    opener: Any | None = None,
+    resolver: Callable[..., Any] = socket.getaddrinfo,
+    timeout_seconds: float = 30.0,
+) -> bytes:
+    requested_id = _validated_vulnerability_id(vulnerability_id)
+    endpoint = f"{OSV_VULN_ENDPOINT}{requested_id}"
+    active_opener = opener or _default_opener(resolver)
+    req = request.Request(
+        endpoint,
+        method="GET",
+        headers={
+            "Accept": "application/json",
+            "Accept-Encoding": "identity",
+            "User-Agent": "osv-threat-delta/0.2.0",
+        },
+    )
+    with active_opener.open(req, timeout=timeout_seconds) as response:
+        status = getattr(response, "status", None)
+        if status is None:
+            status = response.getcode()
+        if status != 200:
+            raise ValueError(f"OSV returned HTTP {status} for {requested_id}")
+        if response.geturl() != endpoint:
+            raise ValueError("OSV response URL differs from the pinned vulnerability endpoint")
+        if response.headers.get_content_type() != "application/json":
+            raise ValueError("OSV response content type is not application/json")
+        content_encoding = response.headers.get("Content-Encoding", "identity").lower()
+        if content_encoding != "identity":
+            raise ValueError("OSV response content encoding is not identity")
+        content_length = response.headers.get("Content-Length")
+        if content_length is not None:
+            try:
+                parsed_content_length = int(content_length)
+            except ValueError as exc:
+                raise ValueError("OSV response Content-Length is invalid") from exc
+            if parsed_content_length < 0 or parsed_content_length > MAX_RESPONSE_BYTES:
+                raise ValueError("OSV response exceeds the bounded size limit")
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise ValueError("OSV response exceeds the bounded size limit")
+    payload = _strict_json_loads(raw, f"OSV vulnerability {requested_id}")
+    if not isinstance(payload, Mapping):
+        raise ValueError("OSV vulnerability response must be an object")
+    if payload.get("id") != requested_id:
+        raise ValueError("OSV vulnerability response id differs from the requested id")
+    return raw
+
+
+def _batch_payload(raw: bytes, package_count: int) -> Mapping[str, Any]:
+    payload = _strict_json_loads(raw, "OSV response")
+    if not isinstance(payload, Mapping):
+        raise ValueError("OSV response must be an object")
+    results = payload.get("results")
+    if not isinstance(results, list) or len(results) != package_count:
+        raise ValueError("OSV result count differs from the lock package count")
+    for result in results:
+        if not isinstance(result, Mapping):
+            raise ValueError("OSV result entry must be an object")
+        if result.get("next_page_token") not in (None, ""):
+            raise ValueError("OSV result contains an unconsumed next_page_token")
+    return payload
+
+
+def _hydration_ids(raw: bytes, packages: Sequence[LockedPackage]) -> Tuple[str, ...]:
+    payload = _batch_payload(raw, len(packages))
+    identifiers: set[str] = set()
+    for result in payload["results"]:
+        vulnerabilities = result.get("vulns", [])
+        if not isinstance(vulnerabilities, list) or len(vulnerabilities) > 512:
+            raise ValueError("OSV vulnerabilities must be a bounded list")
+        for vulnerability in vulnerabilities:
+            if not isinstance(vulnerability, Mapping):
+                raise ValueError("OSV vulnerability must be an object")
+            vulnerability_id = _validated_vulnerability_id(vulnerability.get("id"))
+            # Production querybatch stubs currently contain only id and modified.
+            # Optional detail fields may be absent from a genuine full record, so
+            # classify the known stub shape rather than refetching valid records.
+            if "affected" not in vulnerability:
+                identifiers.add(vulnerability_id)
+                if len(identifiers) > MAX_HYDRATED_VULNS:
+                    raise ValueError("OSV hydration set exceeds the bounded limit")
+    return tuple(sorted(identifiers))
+
+
+def _merge_hydrated_response(
+    raw: bytes,
+    packages: Sequence[LockedPackage],
+    hydrated: Mapping[str, bytes],
+) -> bytes:
+    payload = _batch_payload(raw, len(packages))
+    decoded: Dict[str, Mapping[str, Any]] = {}
+    for vulnerability_id, hydrated_raw in hydrated.items():
+        safe_id = _validated_vulnerability_id(vulnerability_id)
+        record = _strict_json_loads(hydrated_raw, f"OSV vulnerability {safe_id}")
+        if not isinstance(record, Mapping) or record.get("id") != safe_id:
+            raise ValueError("OSV vulnerability response id differs from the requested id")
+        decoded[safe_id] = record
+
+    merged_results = []
+    used: set[str] = set()
+    for result in payload["results"]:
+        merged_result = dict(result)
+        merged_vulnerabilities = []
+        for vulnerability in result.get("vulns", []):
+            vulnerability_id = _validated_vulnerability_id(vulnerability.get("id"))
+            if vulnerability_id in decoded:
+                full = dict(vulnerability)
+                full.update(decoded[vulnerability_id])
+                merged_vulnerabilities.append(full)
+                used.add(vulnerability_id)
+            else:
+                merged_vulnerabilities.append(dict(vulnerability))
+        merged_result["vulns"] = merged_vulnerabilities
+        merged_result.pop("next_page_token", None)
+        merged_results.append(merged_result)
+    if used != set(decoded):
+        raise ValueError("hydrated OSV evidence is not bound to a batch finding")
+    merged_payload = dict(payload)
+    merged_payload["results"] = merged_results
+    return _canonical_json(merged_payload)
+
+
 def _bounded_string(value: Any, label: str, *, maximum: int) -> str:
     if not isinstance(value, str) or not value or len(value) > maximum:
         raise ValueError(f"{label} must be a non-empty bounded string")
@@ -378,7 +533,7 @@ def _normalize_string_list(value: Any, label: str, *, maximum: int) -> Tuple[str
 def _fix_versions(vulnerability: Mapping[str, Any], package: LockedPackage) -> Tuple[str, ...]:
     fixes: set[str] = set()
     affected_rows = vulnerability.get("affected", [])
-    if not isinstance(affected_rows, list) or len(affected_rows) > 256:
+    if not isinstance(affected_rows, list) or len(affected_rows) > 4_096:
         raise ValueError("OSV affected must be a bounded list")
     for affected in affected_rows:
         if not isinstance(affected, Mapping):
@@ -391,13 +546,16 @@ def _fix_versions(vulnerability: Mapping[str, Any], package: LockedPackage) -> T
         if _canonical_name(str(package_row.get("name", ""))) != package.name:
             continue
         ranges = affected.get("ranges", [])
-        if not isinstance(ranges, list) or len(ranges) > 128:
+        if not isinstance(ranges, list) or len(ranges) > 1_024:
             raise ValueError("OSV affected ranges must be a bounded list")
         for range_row in ranges:
             if not isinstance(range_row, Mapping):
                 raise ValueError("OSV range entry must be an object")
+            range_type = range_row.get("type")
+            if range_type not in (None, "ECOSYSTEM", "SEMVER"):
+                continue
             events = range_row.get("events", [])
-            if not isinstance(events, list) or len(events) > 512:
+            if not isinstance(events, list) or len(events) > 4_096:
                 raise ValueError("OSV range events must be a bounded list")
             for event in events:
                 if not isinstance(event, Mapping):
@@ -410,13 +568,11 @@ def _fix_versions(vulnerability: Mapping[str, Any], package: LockedPackage) -> T
     return tuple(sorted(fixes))
 
 
-def normalize_osv_response(raw: bytes, packages: Sequence[LockedPackage]) -> Tuple[Dict[str, Any], ...]:
-    payload = _strict_json_loads(raw, "OSV response")
-    if not isinstance(payload, Mapping):
-        raise ValueError("OSV response must be an object")
-    results = payload.get("results")
-    if not isinstance(results, list) or len(results) != len(packages):
-        raise ValueError("OSV result count differs from the lock package count")
+def normalize_osv_response(
+    raw: bytes, packages: Sequence[LockedPackage]
+) -> Tuple[Dict[str, Any], ...]:
+    payload = _batch_payload(raw, len(packages))
+    results = payload["results"]
 
     findings: list[Dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
@@ -429,26 +585,36 @@ def normalize_osv_response(raw: bytes, packages: Sequence[LockedPackage]) -> Tup
         for vulnerability in vulnerabilities:
             if not isinstance(vulnerability, Mapping):
                 raise ValueError("OSV vulnerability must be an object")
-            vulnerability_id = _bounded_string(vulnerability.get("id"), "OSV id", maximum=128)
-            if not _ID_RE.fullmatch(vulnerability_id):
-                raise ValueError("OSV id has an invalid identifier")
+            vulnerability_id = _validated_vulnerability_id(vulnerability.get("id"))
             key = (package.name, vulnerability_id)
             if key in seen:
                 raise ValueError("OSV response contains a duplicate package finding")
             seen.add(key)
             summary = vulnerability.get("summary", "")
             if summary:
-                summary = _bounded_string(summary, "OSV summary", maximum=MAX_SUMMARY_CHARACTERS)
+                summary = _bounded_string(
+                    summary, "OSV summary", maximum=MAX_SUMMARY_CHARACTERS
+                )
             finding: Dict[str, Any] = {
                 "package": package.name,
                 "version": package.version,
                 "id": vulnerability_id,
                 "aliases": list(
-                    _normalize_string_list(vulnerability.get("aliases"), "OSV aliases", maximum=MAX_ALIASES)
+                    _normalize_string_list(
+                        vulnerability.get("aliases"),
+                        "OSV aliases",
+                        maximum=MAX_ALIASES,
+                    )
                 ),
-                "published": _optional_timestamp(vulnerability.get("published"), "OSV published"),
-                "modified": _optional_timestamp(vulnerability.get("modified"), "OSV modified"),
-                "withdrawn": _optional_timestamp(vulnerability.get("withdrawn"), "OSV withdrawn"),
+                "published": _optional_timestamp(
+                    vulnerability.get("published"), "OSV published"
+                ),
+                "modified": _optional_timestamp(
+                    vulnerability.get("modified"), "OSV modified"
+                ),
+                "withdrawn": _optional_timestamp(
+                    vulnerability.get("withdrawn"), "OSV withdrawn"
+                ),
                 "summary": summary,
                 "fix_versions": list(_fix_versions(vulnerability, package)),
                 "malicious_package": vulnerability_id.startswith("MAL-"),
@@ -458,7 +624,57 @@ def normalize_osv_response(raw: bytes, packages: Sequence[LockedPackage]) -> Tup
     return tuple(sorted(findings, key=lambda item: (item["package"], item["id"])))
 
 
-def compare_reports(current_findings: Sequence[Mapping[str, Any]], previous: Mapping[str, Any] | None, lock_sha256: str) -> Dict[str, Any]:
+def _package_delta(
+    current_packages: Sequence[LockedPackage],
+    previous: Mapping[str, Any] | None,
+) -> Dict[str, Any]:
+    current = {package.name: package.version for package in current_packages}
+    if previous is None:
+        return {
+            "added": [
+                {"name": name, "version": current[name]} for name in sorted(current)
+            ],
+            "upgraded": [],
+            "removed": [],
+            "complete": True,
+        }
+    inventory = previous.get("inventory")
+    rows = inventory.get("packages") if isinstance(inventory, Mapping) else None
+    if not isinstance(rows, list):
+        return {"added": [], "upgraded": [], "removed": [], "complete": False}
+    old: Dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise ValueError("previous threat report package inventory is invalid")
+        name = row.get("name")
+        version = row.get("version")
+        if not isinstance(name, str) or not isinstance(version, str) or name in old:
+            raise ValueError("previous threat report package inventory is invalid")
+        old[name] = version
+    return {
+        "added": [
+            {"name": name, "version": current[name]}
+            for name in sorted(current.keys() - old.keys())
+        ],
+        "upgraded": [
+            {"name": name, "from": old[name], "to": current[name]}
+            for name in sorted(current.keys() & old.keys())
+            if current[name] != old[name]
+        ],
+        "removed": [
+            {"name": name, "version": old[name]}
+            for name in sorted(old.keys() - current.keys())
+        ],
+        "complete": True,
+    }
+
+
+def compare_reports(
+    current_findings: Sequence[Mapping[str, Any]],
+    previous: Mapping[str, Any] | None,
+    lock_sha256: str,
+    current_packages: Sequence[LockedPackage] = (),
+) -> Dict[str, Any]:
     current = {
         (str(item["package"]), str(item["id"])): item
         for item in current_findings
@@ -472,21 +688,13 @@ def compare_reports(current_findings: Sequence[Mapping[str, Any]], previous: Map
             "changed": [],
             "resolved": [],
             "notify": bool(new),
+            "package_delta": _package_delta(current_packages, None),
         }
     if previous.get("version") not in SUPPORTED_PREVIOUS_VERSIONS:
         raise ValueError("previous threat report has an unsupported version")
     previous_inventory = previous.get("inventory")
     if not isinstance(previous_inventory, Mapping):
         raise ValueError("previous threat report inventory is invalid")
-    if previous_inventory.get("lock_sha256") != lock_sha256:
-        new = sorted(f"{package}:{finding_id}" for package, finding_id in current)
-        return {
-            "baseline": "LOCK_CHANGED",
-            "new": new,
-            "changed": [],
-            "resolved": [],
-            "notify": True,
-        }
     previous_findings = previous.get("findings")
     if not isinstance(previous_findings, list):
         raise ValueError("previous threat report findings are invalid")
@@ -503,12 +711,14 @@ def compare_reports(current_findings: Sequence[Mapping[str, Any]], previous: Map
         if current[key].get("finding_sha256") != old[key].get("finding_sha256")
     )
     render = lambda keys: [f"{package}:{finding_id}" for package, finding_id in keys]
+    lock_changed = previous_inventory.get("lock_sha256") != lock_sha256
     return {
-        "baseline": "COMPARABLE",
+        "baseline": "LOCK_CHANGED" if lock_changed else "COMPARABLE",
         "new": render(new_keys),
         "changed": render(changed_keys),
         "resolved": render(resolved_keys),
-        "notify": bool(new_keys or changed_keys or resolved_keys),
+        "notify": lock_changed or bool(new_keys or changed_keys or resolved_keys),
+        "package_delta": _package_delta(current_packages, previous),
     }
 
 
@@ -520,8 +730,16 @@ def compile_report(
     raw_response: bytes,
     observed_at: str,
     previous: Mapping[str, Any] | None = None,
+    hydrated_responses: Mapping[str, bytes] | None = None,
 ) -> Dict[str, Any]:
-    findings = normalize_osv_response(raw_response, packages)
+    hydrated = dict(hydrated_responses or {})
+    if sum(len(value) for value in hydrated.values()) > MAX_HYDRATED_BYTES:
+        raise ValueError("OSV hydrated evidence exceeds the aggregate size limit")
+    required_hydration = set(_hydration_ids(raw_response, packages))
+    if set(hydrated) != required_hydration:
+        raise ValueError("OSV hydration evidence differs from the batch stub set")
+    merged_response = _merge_hydrated_response(raw_response, packages, hydrated)
+    findings = normalize_osv_response(merged_response, packages)
     active_count = sum(1 for item in findings if not item["withdrawn"])
     previous_report_sha256 = ""
     if previous is not None:
@@ -541,12 +759,24 @@ def compile_report(
             "lock_ref": lock_path.name,
             "lock_sha256": lock_sha256,
             "package_count": len(packages),
+            "packages": [
+                {"name": package.name, "version": package.version}
+                for package in packages
+            ],
         },
         "source": {
             "provider": "OSV.dev",
             "endpoint": OSV_ENDPOINT,
             "response_sha256": _sha256(raw_response),
             "response_bytes": len(raw_response),
+            "hydrated_vulns": [
+                {
+                    "id": vulnerability_id,
+                    "response_sha256": _sha256(hydrated[vulnerability_id]),
+                    "response_bytes": len(hydrated[vulnerability_id]),
+                }
+                for vulnerability_id in sorted(hydrated)
+            ],
         },
         "result": {
             "finding_count": len(findings),
@@ -560,7 +790,7 @@ def compile_report(
             ),
         },
         "findings": list(findings),
-        "delta": compare_reports(findings, previous, lock_sha256),
+        "delta": compare_reports(findings, previous, lock_sha256, packages),
         "comparison": {
             "previous_report_sha256": previous_report_sha256,
         },
@@ -631,7 +861,7 @@ def scan_lock(
     observed_at: str | None = None,
 ) -> Dict[str, Any]:
     root = root.resolve()
-    lock_path = lock_path.resolve()
+    lock_path = _absolute_lexical_path(lock_path)
     lexical_state_dir = _absolute_lexical_path(state_dir)
     _assert_outside_git_worktrees(lexical_state_dir)
     state_dir = lexical_state_dir.resolve(strict=False)
@@ -645,7 +875,19 @@ def scan_lock(
         previous_path = output / "current.json"
         previous = _load_previous(previous_path)
         request_body = build_osv_request(packages)
-        raw_response = fetch_osv_batch(request_body, opener=opener)
+        active_opener = opener or _default_opener(socket.getaddrinfo)
+        raw_response = fetch_osv_batch(request_body, opener=active_opener)
+        hydrated_responses: Dict[str, bytes] = {}
+        hydrated_bytes = 0
+        for vulnerability_id in _hydration_ids(raw_response, packages):
+            hydrated_raw = fetch_osv_vulnerability(
+                vulnerability_id,
+                opener=active_opener,
+            )
+            hydrated_bytes += len(hydrated_raw)
+            if hydrated_bytes > MAX_HYDRATED_BYTES:
+                raise ValueError("OSV hydrated evidence exceeds the aggregate size limit")
+            hydrated_responses[vulnerability_id] = hydrated_raw
         report = compile_report(
             packages=packages,
             lock_path=lock_path,
@@ -653,21 +895,16 @@ def scan_lock(
             raw_response=raw_response,
             observed_at=observed_at or datetime.now(timezone.utc).isoformat(),
             previous=previous,
+            hydrated_responses=hydrated_responses,
         )
         raw_dir = ensure_private_directory(output / "raw")
-        raw_path = raw_dir / f"{report['source']['response_sha256']}.json"
-        if raw_path.is_symlink():
-            raise ValueError("raw OSV response path must not be a symlink")
-        if raw_path.exists():
-            existing_raw = _read_file_no_symlinks(
-                raw_path,
-                maximum=MAX_RESPONSE_BYTES,
-                label="raw OSV response",
+        _store_raw_response(raw_dir, raw_response, label="raw OSV response")
+        for vulnerability_id in sorted(hydrated_responses):
+            _store_raw_response(
+                raw_dir,
+                hydrated_responses[vulnerability_id],
+                label=f"raw OSV vulnerability {vulnerability_id}",
             )
-            if _sha256(existing_raw) != report["source"]["response_sha256"]:
-                raise ValueError("existing raw OSV response hash mismatch")
-        else:
-            atomic_write_text(raw_path, raw_response.decode("utf-8"))
         if previous is not None:
             atomic_write_text(
                 output / "previous.json",
@@ -678,6 +915,28 @@ def scan_lock(
             json.dumps(report, indent=2, sort_keys=True) + "\n",
         )
         return report
+
+
+def _store_raw_response(raw_dir: Path, raw: bytes, *, label: str) -> str:
+    response_hash = _sha256(raw)
+    raw_path = raw_dir / f"{response_hash}.json"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label} must be UTF-8") from exc
+    if raw_path.is_symlink():
+        raise ValueError(f"{label} path must not be a symlink")
+    if raw_path.exists():
+        existing_raw = _read_file_no_symlinks(
+            raw_path,
+            maximum=MAX_RESPONSE_BYTES,
+            label=label,
+        )
+        if existing_raw != raw:
+            raise ValueError(f"existing {label} content differs from its hash binding")
+    else:
+        atomic_write_text(raw_path, text)
+    return response_hash
 
 
 def _validate_inventory(
@@ -694,6 +953,11 @@ def _validate_inventory(
         "lock_sha256": lock_hash,
         "package_count": len(packages),
     }
+    if report.get("version") == THREAT_DELTA_VERSION:
+        expected["packages"] = [
+            {"name": package.name, "version": package.version}
+            for package in packages
+        ]
     if report.get("inventory") != expected:
         raise ValueError(f"{label} inventory differs from the current lock inventory")
 
@@ -719,15 +983,78 @@ def _normalized_findings_from_report(
     )
     if _sha256(raw_response) != response_hash:
         raise ValueError(f"{label} raw OSV response hash mismatch")
+    hydrated_bindings = source.get("hydrated_vulns", [])
+    if report.get("version") == THREAT_DELTA_VERSION:
+        if not isinstance(hydrated_bindings, list):
+            raise ValueError(f"{label} hydrated evidence bindings are invalid")
+    elif "hydrated_vulns" in source:
+        raise ValueError(f"{label} legacy source metadata is invalid")
+    hydrated: Dict[str, bytes] = {}
+    expected_bindings = []
+    hydrated_bytes = 0
+    for binding in hydrated_bindings:
+        if not isinstance(binding, Mapping) or set(binding) != {
+            "id",
+            "response_sha256",
+            "response_bytes",
+        }:
+            raise ValueError(f"{label} hydrated evidence binding is invalid")
+        vulnerability_id = _validated_vulnerability_id(binding.get("id"))
+        hydrated_hash = binding.get("response_sha256")
+        if not isinstance(hydrated_hash, str) or not _SHA256_RE.fullmatch(
+            hydrated_hash
+        ):
+            raise ValueError(f"{label} hydrated response hash is invalid")
+        if vulnerability_id in hydrated:
+            raise ValueError(f"{label} hydrated evidence contains a duplicate id")
+        hydrated_raw = _read_file_no_symlinks(
+            raw_dir / f"{hydrated_hash}.json",
+            maximum=MAX_RESPONSE_BYTES,
+            label=f"{label} raw OSV vulnerability {vulnerability_id}",
+        )
+        if _sha256(hydrated_raw) != hydrated_hash:
+            raise ValueError(f"{label} hydrated OSV response hash mismatch")
+        if binding.get("response_bytes") != len(hydrated_raw):
+            raise ValueError(f"{label} hydrated OSV response byte count differs")
+        hydrated_bytes += len(hydrated_raw)
+        if hydrated_bytes > MAX_HYDRATED_BYTES:
+            raise ValueError(f"{label} hydrated evidence exceeds the aggregate size limit")
+        record = _strict_json_loads(
+            hydrated_raw,
+            f"{label} OSV vulnerability {vulnerability_id}",
+        )
+        if not isinstance(record, Mapping) or record.get("id") != vulnerability_id:
+            raise ValueError(f"{label} hydrated OSV response id differs")
+        hydrated[vulnerability_id] = hydrated_raw
+        expected_bindings.append(
+            {
+                "id": vulnerability_id,
+                "response_sha256": hydrated_hash,
+                "response_bytes": len(hydrated_raw),
+            }
+        )
+    if hydrated_bindings != sorted(expected_bindings, key=lambda item: item["id"]):
+        raise ValueError(f"{label} hydrated evidence bindings are not canonical")
+    if report.get("version") == THREAT_DELTA_VERSION:
+        required_hydration = set(_hydration_ids(raw_response, packages))
+        if set(hydrated) != required_hydration:
+            raise ValueError(f"{label} hydrated evidence differs from the batch stub set")
     expected_source = {
         "provider": "OSV.dev",
         "endpoint": OSV_ENDPOINT,
         "response_sha256": response_hash,
         "response_bytes": len(raw_response),
     }
+    if report.get("version") == THREAT_DELTA_VERSION:
+        expected_source["hydrated_vulns"] = expected_bindings
     if source != expected_source:
         raise ValueError(f"{label} source metadata differs from the raw OSV response")
-    findings = normalize_osv_response(raw_response, packages)
+    merged_response = (
+        _merge_hydrated_response(raw_response, packages, hydrated)
+        if report.get("version") == THREAT_DELTA_VERSION
+        else raw_response
+    )
+    findings = normalize_osv_response(merged_response, packages)
     if report.get("findings") != list(findings):
         raise ValueError(f"{label} findings differ from the normalized raw OSV response")
     return findings
@@ -783,6 +1110,13 @@ def verify_report(
     previous_report_path: Path | None = None,
 ) -> Dict[str, Any]:
     errors: list[str] = []
+    receipt: Dict[str, Any] = {
+        "report_sha256": "",
+        "lock_sha256": "",
+        "response_sha256": "",
+        "hydrated_count": 0,
+        "findings": 0,
+    }
     try:
         report_input = _absolute_lexical_path(report_path)
         state_dir = report_input.parent.resolve(strict=False)
@@ -800,6 +1134,8 @@ def verify_report(
             state_dir / previous_input.name
         )
         _assert_outside_git_worktrees(state_dir)
+        packages, lock_hash = parse_requirements_lock(lock_path)
+        receipt["lock_sha256"] = lock_hash
         report_raw = _read_file_no_symlinks(
             report_path,
             maximum=MAX_REPORT_BYTES,
@@ -808,6 +1144,13 @@ def verify_report(
         report = _strict_json_loads(report_raw, "threat report")
         if not isinstance(report, Mapping):
             raise ValueError("report must be an object")
+        receipt["report_sha256"] = str(report.get("report_sha256", ""))
+        source = report.get("source")
+        if isinstance(source, Mapping):
+            receipt["response_sha256"] = str(source.get("response_sha256", ""))
+            hydrated_bindings = source.get("hydrated_vulns", [])
+            if isinstance(hydrated_bindings, list):
+                receipt["hydrated_count"] = len(hydrated_bindings)
         envelope_errors = _validate_report_envelope(report)
         if envelope_errors:
             raise ValueError(", ".join(envelope_errors))
@@ -819,7 +1162,6 @@ def verify_report(
             )
             if locked_report_raw != report_raw:
                 raise ValueError("threat report changed while verification began")
-            packages, lock_hash = parse_requirements_lock(lock_path)
             _validate_inventory(
                 report,
                 packages,
@@ -833,6 +1175,7 @@ def verify_report(
                 raw_dir,
                 label="report",
             )
+            receipt["findings"] = len(findings)
             active_count = sum(1 for item in findings if not item["withdrawn"])
             expected_result = {
                 "finding_count": len(findings),
@@ -862,7 +1205,7 @@ def verify_report(
                 lock_path=lock_path,
                 lock_hash=lock_hash,
             )
-            expected_delta = compare_reports(findings, previous, lock_hash)
+            expected_delta = compare_reports(findings, previous, lock_hash, packages)
             if report.get("delta") != expected_delta:
                 raise ValueError("report delta differs from the bound predecessor")
     except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -873,21 +1216,178 @@ def verify_report(
         "passed": not errors,
         "errors": errors,
         "authority": dict(_AUTHORITY),
+        **receipt,
     }
 
 
 def summarize(report: Mapping[str, Any]) -> str:
     result = report["result"]
     delta = report["delta"]
-    return "\n".join(
+    lines = [
+        f"THREAT_DELTA: {report['state']}",
+        f"packages={report['inventory']['package_count']} "
+        f"active_findings={result['active_finding_count']} "
+        f"malicious_packages={result['malicious_package_count']}",
+        f"baseline={delta['baseline']} new={len(delta['new'])} changed={len(delta['changed'])} "
+        f"resolved={len(delta['resolved'])} notify={str(delta['notify']).lower()}",
+        "authority=remediation_allowed=false installation_allowed=false quarantine_allowed=false "
+        "deployment_allowed=false publication_allowed=false security_assurance_granted=false",
+        f"boundary={report['boundary']}",
+    ]
+    new = set(delta["new"])
+    changed = set(delta["changed"])
+    detail_lines = []
+    for finding in report.get("findings", []):
+        if not isinstance(finding, Mapping) or finding.get("withdrawn"):
+            continue
+        key = f"{finding.get('package')}:{finding.get('id')}"
+        label = "NEW" if key in new else "CHANGED" if key in changed else "ACTIVE"
+        aliases = _bounded_list_display(finding.get("aliases", []), empty="none")
+        fixes = _bounded_list_display(finding.get("fix_versions", []), empty="unknown")
+        detail_lines.append(
+            f"{label} {finding.get('package')}=={finding.get('version')} "
+            f"id={finding.get('id')} aliases={aliases} fix={fixes}"
+        )
+    for key in delta.get("resolved", []):
+        detail_lines.append(f"RESOLVED {key}")
+    maximum_details = 50
+    lines.extend(detail_lines[:maximum_details])
+    if len(detail_lines) > maximum_details:
+        lines.append(f"TRUNCATED remaining_findings={len(detail_lines) - maximum_details}")
+    return "\n".join(lines)
+
+
+def _bounded_list_display(values: Any, *, empty: str, maximum: int = 240) -> str:
+    if not isinstance(values, list) or not values:
+        return empty
+    rendered = ",".join(str(value) for value in values)
+    if len(rendered) <= maximum:
+        return rendered
+    return rendered[: maximum - 12] + "...truncated"
+
+
+def _markdown_cell(value: Any, *, maximum: int = 240) -> str:
+    text = " ".join(str(value).split())
+    if len(text) > maximum:
+        text = text[: maximum - 1] + "…"
+    return text.replace("|", "\\|")
+
+
+def format_markdown(
+    report: Mapping[str, Any], audit: Mapping[str, Any] | None = None
+) -> str:
+    delta = report["delta"]
+    new = set(delta.get("new", []))
+    changed = set(delta.get("changed", []))
+    rows = []
+    present_keys = set()
+    for finding in report.get("findings", []):
+        if not isinstance(finding, Mapping):
+            continue
+        key = f"{finding.get('package')}:{finding.get('id')}"
+        present_keys.add(key)
+        if finding.get("withdrawn"):
+            label = "WITHDRAWN"
+        elif key in new:
+            label = "NEW"
+        elif key in changed:
+            label = "CHANGED"
+        else:
+            label = "ACTIVE"
+        aliases = [str(alias) for alias in finding.get("aliases", [])]
+        cves = [alias for alias in aliases if alias.startswith("CVE-")]
+        identifier = str(finding.get("id"))
+        if cves:
+            identifier += " / " + ", ".join(cves)
+        rows.append(
+            (
+                label,
+                finding.get("package", ""),
+                finding.get("version", ""),
+                identifier,
+                ", ".join(str(value) for value in finding.get("fix_versions", []))
+                or "unknown",
+                finding.get("summary", ""),
+            )
+        )
+    for key in delta.get("resolved", []):
+        if key not in present_keys:
+            package, _, finding_id = str(key).partition(":")
+            rows.append(("RESOLVED", package, "", finding_id, "", ""))
+
+    output = [
+        "# OSV Threat Delta",
+        "",
+        f"- **State:** `{_markdown_cell(report.get('state', ''))}`",
+        f"- **Baseline:** `{_markdown_cell(delta.get('baseline', ''))}`",
+        f"- **Notify:** `{str(bool(delta.get('notify'))).lower()}`",
+    ]
+    if audit is not None:
+        output.extend(
+            (
+                f"- **Verification:** `{_markdown_cell(audit.get('status', ''))}`",
+                f"- **Report SHA-256:** `{_markdown_cell(audit.get('report_sha256', ''))}`",
+                f"- **Lock SHA-256:** `{_markdown_cell(audit.get('lock_sha256', ''))}`",
+                f"- **Batch SHA-256:** `{_markdown_cell(audit.get('response_sha256', ''))}`",
+                f"- **Hydrated advisories:** `{audit.get('hydrated_count', 0)}`",
+            )
+        )
+    output.extend(
         (
-            f"THREAT_DELTA: {report['state']}",
-            f"packages={report['inventory']['package_count']} active_findings={result['active_finding_count']} "
-            f"malicious_packages={result['malicious_package_count']}",
-            f"baseline={delta['baseline']} new={len(delta['new'])} changed={len(delta['changed'])} "
-            f"resolved={len(delta['resolved'])} notify={str(delta['notify']).lower()}",
-            "authority=remediation_allowed=false installation_allowed=false quarantine_allowed=false "
-            "deployment_allowed=false publication_allowed=false security_assurance_granted=false",
-            f"boundary={report['boundary']}",
+            "",
+            "| Delta | Package | Version | ID / CVE | Fix Versions | Summary |",
+            "| --- | --- | --- | --- | --- | --- |",
         )
     )
+    for row in rows[:200]:
+        output.append("| " + " | ".join(_markdown_cell(value) for value in row) + " |")
+    if not rows:
+        output.append("| NONE | — | — | — | — | No applicable findings |")
+    if len(rows) > 200:
+        output.append(
+            f"\n_Table truncated: {len(rows) - 200} additional finding rows "
+            "are in the JSON report._"
+        )
+    output.extend(
+        (
+            "",
+            "> **Authority:** `remediation_allowed=false`, `installation_allowed=false`, "
+            "`quarantine_allowed=false`, `deployment_allowed=false`, "
+            "`publication_allowed=false`, `security_assurance_granted=false`",
+            f"> **Boundary:** {_markdown_cell(report.get('boundary', ''), maximum=600)}",
+        )
+    )
+    return "\n".join(output)
+
+
+def format_audit_summary(audit: Mapping[str, Any]) -> str:
+    lines = [
+        f"THREAT_DELTA_AUDIT: {audit['status']}",
+        f"report_sha256={audit.get('report_sha256', '')} "
+        f"lock_sha256={audit.get('lock_sha256', '')}",
+        f"response_sha256={audit.get('response_sha256', '')} "
+        f"hydrated_count={audit.get('hydrated_count', 0)} findings={audit.get('findings', 0)}",
+        "authority=remediation_allowed=false installation_allowed=false quarantine_allowed=false "
+        "deployment_allowed=false publication_allowed=false security_assurance_granted=false",
+    ]
+    lines.extend(f"- {issue}" for issue in audit.get("errors", []))
+    return "\n".join(lines)
+
+
+def load_verified_report(
+    path: Path, *, expected_sha256: str | None = None
+) -> Mapping[str, Any]:
+    raw = _read_file_no_symlinks(
+        path,
+        maximum=MAX_REPORT_BYTES,
+        label="threat report",
+    )
+    report = _strict_json_loads(raw, "threat report")
+    if not isinstance(report, Mapping):
+        raise ValueError("report must be an object")
+    errors = _validate_report_envelope(report)
+    if errors:
+        raise ValueError(", ".join(errors))
+    if expected_sha256 is not None and report.get("report_sha256") != expected_sha256:
+        raise ValueError("threat report changed after verification")
+    return report

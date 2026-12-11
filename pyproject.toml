@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "osv-threat-delta"
-version = "0.1.0"
+version = "0.2.0"
 description = "A fail-closed, evidence-preserving OSV delta scanner for hash-pinned Python lockfiles."
 readme = "README.md"
 requires-python = ">=3.10"

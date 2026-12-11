@@ -38,7 +38,7 @@ the application is secure.
 | --- | --- |
 | Exact inventory | Accepts only exact PyPI pins with SHA-256 hashes |
 | Delta-first | Separates new, changed, and resolved findings |
-| Evidence-preserving | Stores the bounded raw OSV response by content hash |
+| Evidence-preserving | Stores the bounded batch and hydrated advisory responses by content hash |
 | Independently checked | `verify` rebuilds findings and deltas from source evidence |
 | Fail-closed transport | Rejects proxies, redirects, non-public DNS answers, compression, and oversized responses |
 | Private state | Uses atomic writes, owner-only permissions, symlink refusal, and a process lock |
@@ -61,6 +61,12 @@ Generate a fully pinned lockfile with hashes. For example, with `pip-tools`:
 ```bash
 python -m pip install pip-tools
 pip-compile --generate-hashes --output-file requirements.lock requirements.in
+```
+
+Or with `uv`:
+
+```bash
+uv pip compile --generate-hashes --output-file requirements.lock requirements.in
 ```
 
 Run a scan. State must live outside every Git worktree:
@@ -93,7 +99,8 @@ authority=remediation_allowed=false installation_allowed=false quarantine_allowe
 boundary=OSV findings for the exact pinned lock at one observation time; not runtime exposure, vulnerability absence, exploitability, containment, or remediation authority
 ```
 
-Use `--format json` for machine-readable output. Add `--fail-on-findings` to
+Use `--format json` for machine-readable output or `--format markdown` for a
+GitHub-flavored finding table. Add `--fail-on-findings` to
 `scan` when a CI job should return status `1` for active findings. Without that
 flag, findings are reported but do not turn a scheduled observation into a
 failed process.
@@ -116,13 +123,23 @@ The scanner intentionally does not send notifications. Let your scheduler,
 CI system, or a small wrapper notify only when `delta.notify` is true or a scan
 returns `2`. This keeps delivery policy separate from evidence collection.
 
+For GitHub Actions, start from [`examples/github-action.yml`](examples/github-action.yml):
+
+```yaml
+env: { OSV_THREAT_DELTA_STATE: "${{ runner.temp }}/osv-threat-delta-state" }
+steps:
+  - run: osv-threat-delta scan --state-dir "$OSV_THREAT_DELTA_STATE" --format markdown >> "$GITHUB_STEP_SUMMARY"
+  - run: osv-threat-delta verify --state-dir "$OSV_THREAT_DELTA_STATE" --format summary
+```
+
 ## Supported input
 
 Threat Delta intentionally parses a narrow, reviewable subset of
-`pip-compile --generate-hashes` output. Every dependency must be an exact `==`
-pin followed by one or more SHA-256 hashes. Comments and blank lines are
-allowed. Extras, editable installs, URLs, ranges, markers, includes, options, and
-unhashed pins are rejected.
+`pip-compile --generate-hashes` and `uv pip compile --generate-hashes` output.
+Every dependency must be an exact `==` pin followed by one or more SHA-256
+hashes. PEP 508 extras on exact pins are accepted and normalized to the base
+package name. Comments and blank lines are allowed. Editable installs, URLs,
+ranges, markers, includes, options, and unhashed pins are rejected.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full grammar and
 trust boundaries.

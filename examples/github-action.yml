@@ -1,0 +1,40 @@
+name: OSV Threat Delta
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 8 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OSV_THREAT_DELTA_STATE: ${{ runner.temp }}/osv-threat-delta-state
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Restore external evidence state
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ env.OSV_THREAT_DELTA_STATE }}
+          key: osv-threat-delta-${{ runner.os }}-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            osv-threat-delta-${{ runner.os }}-${{ github.ref_name }}-
+      - run: python -m pip install --no-deps -e .
+      - name: Scan and publish Markdown summary
+        run: |
+          osv-threat-delta scan \
+            --state-dir "$OSV_THREAT_DELTA_STATE" \
+            --format markdown >> "$GITHUB_STEP_SUMMARY"
+          # Add --fail-on-findings above when findings should fail this job.
+      - name: Verify retained evidence offline
+        run: |
+          osv-threat-delta verify \
+            --state-dir "$OSV_THREAT_DELTA_STATE" \
+            --format summary
