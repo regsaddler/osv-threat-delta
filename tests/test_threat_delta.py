@@ -298,6 +298,28 @@ class ThreatDeltaTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "HTTP 503"):
             fetch_osv_vulnerability(vulnerability_id, opener=FakeOpener(response))
 
+    def test_scan_bounds_total_hydration_time_before_detail_fetch(self) -> None:
+        with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
+            root = Path(repository)
+            lock = self._lock(root)
+            opener = FakeOpener(FakeResponse(_stub_response()))
+            with (
+                patch.object(threat_delta_module, "MAX_HYDRATION_SECONDS", 0.0),
+                patch.object(
+                    threat_delta_module,
+                    "monotonic",
+                    side_effect=(100.0, 100.0),
+                ),
+                self.assertRaisesRegex(ValueError, "aggregate time limit"),
+            ):
+                scan_lock(
+                    root=root,
+                    lock_path=lock,
+                    state_dir=Path(state),
+                    opener=opener,
+                )
+        self.assertEqual(len(opener.requests), 1)
+
     def test_response_normalization_extracts_fix_and_hashes_finding(self) -> None:
         packages = (
             LockedPackage("demo-pkg", "1.2.3", ("a" * 64,)),
@@ -677,6 +699,98 @@ class ThreatDeltaTests(unittest.TestCase):
         self.assertFalse(upgraded["delta"]["package_delta"]["complete"])
         self.assertTrue(audit["passed"])
 
+    def test_version_one_state_cannot_cross_a_lock_change(self) -> None:
+        with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
+            root = Path(repository)
+            lock = self._lock(root)
+            state_path = Path(state)
+            legacy = scan_lock(
+                root=root,
+                lock_path=lock,
+                state_dir=state_path,
+                opener=FakeOpener(FakeResponse(_response())),
+                observed_at="2026-10-23T12:00:00Z",
+            )
+            legacy["version"] = "osv-threat-delta-v1"
+            legacy["inventory"].pop("packages")
+            legacy["source"].pop("hydrated_vulns")
+            legacy["delta"].pop("package_delta")
+            legacy["report_sha256"] = _report_hash(legacy)
+            (state_path / "current.json").write_text(
+                json.dumps(legacy), encoding="utf-8"
+            )
+            lock.write_text(
+                _lock_text().replace("demo_pkg==1.2.3", "demo_pkg==1.2.4"),
+                encoding="utf-8",
+            )
+
+            class UnexpectedNetwork:
+                def open(self, req, timeout):
+                    raise AssertionError("network must not run for unverifiable legacy state")
+
+            with self.assertRaisesRegex(
+                ValueError,
+                "legacy evidence cannot be verified across a changed lock",
+            ):
+                scan_lock(
+                    root=root,
+                    lock_path=lock,
+                    state_dir=state_path,
+                    opener=UnexpectedNetwork(),
+                    observed_at="2026-10-23T13:00:00Z",
+                )
+
+    def test_version_downgrade_cannot_discard_hydrated_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
+            root = Path(repository)
+            lock = self._lock(root)
+            state_path = Path(state)
+            report = scan_lock(
+                root=root,
+                lock_path=lock,
+                state_dir=state_path,
+                opener=FakeOpener(
+                    [
+                        FakeResponse(_stub_response()),
+                        FakeResponse(
+                            _hydrated_response("GHSA-demo-1234-5678"),
+                            url=f"{OSV_VULN_ENDPOINT}GHSA-demo-1234-5678",
+                        ),
+                        FakeResponse(
+                            _hydrated_response(
+                                "GHSA-withdrawn-1234", withdrawn=True
+                            ),
+                            url=f"{OSV_VULN_ENDPOINT}GHSA-withdrawn-1234",
+                        ),
+                    ]
+                ),
+                observed_at="2026-10-23T12:00:00Z",
+            )
+            report["version"] = "osv-threat-delta-v1"
+            report["inventory"].pop("packages")
+            report["source"].pop("hydrated_vulns")
+            report["delta"].pop("package_delta")
+            report["report_sha256"] = _report_hash(report)
+            (state_path / "current.json").write_text(
+                json.dumps(report), encoding="utf-8"
+            )
+
+            class UnexpectedNetwork:
+                def open(self, req, timeout):
+                    raise AssertionError("network must not run for downgraded evidence")
+
+            with self.assertRaisesRegex(
+                ValueError,
+                "legacy batch stubs cannot be verified",
+            ):
+                scan_lock(
+                    root=root,
+                    lock_path=lock,
+                    state_dir=state_path,
+                    opener=UnexpectedNetwork(),
+                    observed_at="2026-10-23T13:00:00Z",
+                )
+
     def test_verifier_rejects_tampered_hydrated_advisory(self) -> None:
         with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
             root = Path(repository)
@@ -855,6 +969,44 @@ class ThreatDeltaTests(unittest.TestCase):
                     observed_at="2026-10-23T13:00:00Z",
                 )
 
+    def test_scan_replays_changed_lock_predecessor_before_network(self) -> None:
+        with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
+            root = Path(repository)
+            lock = self._lock(root)
+            state_path = Path(state)
+            scan_lock(
+                root=root,
+                lock_path=lock,
+                state_dir=state_path,
+                opener=FakeOpener(FakeResponse(_response(finding=True))),
+                observed_at="2026-10-23T12:00:00Z",
+            )
+            current_path = state_path / "current.json"
+            previous = json.loads(current_path.read_text(encoding="utf-8"))
+            previous["findings"] = []
+            previous["report_sha256"] = _report_hash(previous)
+            current_path.write_text(json.dumps(previous), encoding="utf-8")
+            lock.write_text(
+                _lock_text().replace("demo_pkg==1.2.3", "demo_pkg==1.2.4"),
+                encoding="utf-8",
+            )
+
+            class UnexpectedNetwork:
+                def open(self, req, timeout):
+                    raise AssertionError("network must not run for forged prior evidence")
+
+            with self.assertRaisesRegex(
+                ValueError,
+                "previous threat report findings differ",
+            ):
+                scan_lock(
+                    root=root,
+                    lock_path=lock,
+                    state_dir=state_path,
+                    opener=UnexpectedNetwork(),
+                    observed_at="2026-10-23T13:00:00Z",
+                )
+
     def test_report_tampering_fails_verification(self) -> None:
         with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
             root = Path(repository)
@@ -968,6 +1120,68 @@ class ThreatDeltaTests(unittest.TestCase):
                 "report delta differs from the bound predecessor",
                 audit["errors"],
             )
+
+    def test_changed_lock_predecessor_findings_are_replayed_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:
+            root = Path(repository)
+            lock = self._lock(root)
+            state_path = Path(state)
+            scan_lock(
+                root=root,
+                lock_path=lock,
+                state_dir=state_path,
+                opener=FakeOpener(FakeResponse(_response(finding=True))),
+                observed_at="2026-10-23T12:00:00Z",
+            )
+            lock.write_text(
+                _lock_text().replace("demo_pkg==1.2.3", "demo_pkg==1.2.4"),
+                encoding="utf-8",
+            )
+            current = scan_lock(
+                root=root,
+                lock_path=lock,
+                state_dir=state_path,
+                opener=FakeOpener(FakeResponse(_response(finding=False))),
+                observed_at="2026-10-23T13:00:00Z",
+            )
+            honest_audit = verify_report(
+                report_path=state_path / "current.json",
+                raw_dir=state_path / "raw",
+                lock_path=lock,
+                previous_report_path=state_path / "previous.json",
+            )
+            self.assertTrue(honest_audit["passed"])
+
+            previous_path = state_path / "previous.json"
+            previous = json.loads(previous_path.read_text(encoding="utf-8"))
+            previous["findings"] = []
+            previous["report_sha256"] = _report_hash(previous)
+            previous_path.write_text(json.dumps(previous), encoding="utf-8")
+            packages, lock_hash = parse_requirements_lock(lock)
+            current["comparison"]["previous_report_sha256"] = previous[
+                "report_sha256"
+            ]
+            current["delta"] = compare_reports(
+                current["findings"], previous, lock_hash, packages
+            )
+            current["report_sha256"] = _report_hash(current)
+            (state_path / "current.json").write_text(
+                json.dumps(current), encoding="utf-8"
+            )
+
+            audit = verify_report(
+                report_path=state_path / "current.json",
+                raw_dir=state_path / "raw",
+                lock_path=lock,
+                previous_report_path=previous_path,
+            )
+        self.assertFalse(audit["passed"])
+        self.assertTrue(
+            any(
+                "previous threat report findings differ" in error
+                for error in audit["errors"]
+            )
+        )
 
     def test_invalid_response_hash_cannot_escape_raw_directory(self) -> None:
         with tempfile.TemporaryDirectory() as repository, tempfile.TemporaryDirectory() as state:

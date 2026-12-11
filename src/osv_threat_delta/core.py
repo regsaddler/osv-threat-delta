@@ -12,6 +12,7 @@ import re
 import socket
 import stat as stat_module
 from pathlib import Path
+from time import monotonic
 from typing import Any, Callable, ContextManager, Dict, Iterator, Mapping, Sequence, Tuple
 from urllib import error, request
 from urllib.parse import quote
@@ -32,6 +33,7 @@ MAX_REQUEST_BYTES = 1_000_000
 MAX_RESPONSE_BYTES = 8_000_000
 MAX_HYDRATED_VULNS = 1_024
 MAX_HYDRATED_BYTES = 64_000_000
+MAX_HYDRATION_SECONDS = 120.0
 MAX_REPORT_BYTES = 32_000_000
 MAX_SUMMARY_CHARACTERS = 2_000
 MAX_ALIASES = 64
@@ -874,16 +876,33 @@ def scan_lock(
     with _exclusive_state_lock(output):
         previous_path = output / "current.json"
         previous = _load_previous(previous_path)
+        raw_dir = ensure_private_directory(output / "raw")
+        if previous is not None:
+            _validate_previous_evidence(
+                previous,
+                raw_dir=raw_dir,
+                current_packages=packages,
+                current_lock_path=lock_path,
+                current_lock_hash=lock_sha256,
+                label="previous threat report",
+            )
         request_body = build_osv_request(packages)
         active_opener = opener or _default_opener(socket.getaddrinfo)
         raw_response = fetch_osv_batch(request_body, opener=active_opener)
         hydrated_responses: Dict[str, bytes] = {}
         hydrated_bytes = 0
+        hydration_deadline = monotonic() + MAX_HYDRATION_SECONDS
         for vulnerability_id in _hydration_ids(raw_response, packages):
+            remaining_seconds = hydration_deadline - monotonic()
+            if remaining_seconds <= 0:
+                raise ValueError("OSV hydration exceeded the aggregate time limit")
             hydrated_raw = fetch_osv_vulnerability(
                 vulnerability_id,
                 opener=active_opener,
+                timeout_seconds=min(30.0, remaining_seconds),
             )
+            if monotonic() > hydration_deadline:
+                raise ValueError("OSV hydration exceeded the aggregate time limit")
             hydrated_bytes += len(hydrated_raw)
             if hydrated_bytes > MAX_HYDRATED_BYTES:
                 raise ValueError("OSV hydrated evidence exceeds the aggregate size limit")
@@ -897,7 +916,6 @@ def scan_lock(
             previous=previous,
             hydrated_responses=hydrated_responses,
         )
-        raw_dir = ensure_private_directory(output / "raw")
         _store_raw_response(raw_dir, raw_response, label="raw OSV response")
         for vulnerability_id in sorted(hydrated_responses):
             _store_raw_response(
@@ -960,6 +978,104 @@ def _validate_inventory(
         ]
     if report.get("inventory") != expected:
         raise ValueError(f"{label} inventory differs from the current lock inventory")
+
+
+def _packages_from_v2_inventory(
+    report: Mapping[str, Any], *, label: str
+) -> Tuple[LockedPackage, ...]:
+    inventory = report.get("inventory")
+    if not isinstance(inventory, Mapping) or set(inventory) != {
+        "ecosystem",
+        "lock_ref",
+        "lock_sha256",
+        "package_count",
+        "packages",
+    }:
+        raise ValueError(f"{label} package inventory is invalid")
+    lock_ref = inventory.get("lock_ref")
+    lock_hash = inventory.get("lock_sha256")
+    rows = inventory.get("packages")
+    package_count = inventory.get("package_count")
+    if (
+        inventory.get("ecosystem") != "PyPI"
+        or not isinstance(lock_ref, str)
+        or not lock_ref
+        or Path(lock_ref).name != lock_ref
+        or not isinstance(lock_hash, str)
+        or not _SHA256_RE.fullmatch(lock_hash)
+        or type(package_count) is not int
+        or not isinstance(rows, list)
+        or package_count != len(rows)
+        or len(rows) > MAX_PACKAGES
+    ):
+        raise ValueError(f"{label} package inventory is invalid")
+    packages = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, Mapping) or set(row) != {"name", "version"}:
+            raise ValueError(f"{label} package inventory is invalid")
+        name = _bounded_string(row.get("name"), f"{label} package name", maximum=256)
+        version = _bounded_string(
+            row.get("version"), f"{label} package version", maximum=256
+        )
+        if _canonical_name(name) != name or name in seen:
+            raise ValueError(f"{label} package inventory is invalid")
+        seen.add(name)
+        packages.append(LockedPackage(name=name, version=version, hashes=()))
+    return tuple(packages)
+
+
+def _validate_previous_evidence(
+    previous: Mapping[str, Any],
+    *,
+    raw_dir: Path,
+    current_packages: Sequence[LockedPackage],
+    current_lock_path: Path,
+    current_lock_hash: str,
+    label: str,
+) -> None:
+    inventory = previous.get("inventory")
+    if not isinstance(inventory, Mapping):
+        raise ValueError(f"{label} inventory is invalid")
+    same_lock = inventory.get("lock_sha256") == current_lock_hash
+    if previous.get("version") == THREAT_DELTA_VERSION:
+        previous_packages = (
+            current_packages
+            if same_lock
+            else _packages_from_v2_inventory(previous, label=label)
+        )
+        if same_lock:
+            _validate_inventory(
+                previous,
+                current_packages,
+                current_lock_path,
+                current_lock_hash,
+                label=label,
+            )
+        _normalized_findings_from_report(
+            previous,
+            previous_packages,
+            raw_dir,
+            label=label,
+        )
+        return
+    if not same_lock:
+        raise ValueError(
+            f"{label} legacy evidence cannot be verified across a changed lock"
+        )
+    _validate_inventory(
+        previous,
+        current_packages,
+        current_lock_path,
+        current_lock_hash,
+        label=label,
+    )
+    _normalized_findings_from_report(
+        previous,
+        current_packages,
+        raw_dir,
+        label=label,
+    )
 
 
 def _normalized_findings_from_report(
@@ -1039,6 +1155,10 @@ def _normalized_findings_from_report(
         required_hydration = set(_hydration_ids(raw_response, packages))
         if set(hydrated) != required_hydration:
             raise ValueError(f"{label} hydrated evidence differs from the batch stub set")
+    elif _hydration_ids(raw_response, packages):
+        raise ValueError(
+            f"{label} legacy batch stubs cannot be verified without hydrated evidence"
+        )
     expected_source = {
         "provider": "OSV.dev",
         "endpoint": OSV_ENDPOINT,
@@ -1082,23 +1202,14 @@ def _load_bound_previous(
     previous = _load_previous(previous_report_path)
     if previous is None or previous.get("report_sha256") != previous_hash:
         raise ValueError("bound previous threat report is missing or differs")
-    previous_inventory = previous.get("inventory")
-    if not isinstance(previous_inventory, Mapping):
-        raise ValueError("previous threat report inventory is invalid")
-    if previous_inventory.get("lock_sha256") == lock_hash:
-        _validate_inventory(
-            previous,
-            packages,
-            lock_path,
-            lock_hash,
-            label="previous threat report",
-        )
-        _normalized_findings_from_report(
-            previous,
-            packages,
-            raw_dir,
-            label="previous threat report",
-        )
+    _validate_previous_evidence(
+        previous,
+        raw_dir=raw_dir,
+        current_packages=packages,
+        current_lock_path=lock_path,
+        current_lock_hash=lock_hash,
+        label="previous threat report",
+    )
     return previous
 
 

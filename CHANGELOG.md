@@ -6,6 +6,9 @@ All notable changes will be documented here.
 
 - Hydrate production `querybatch` stubs from bounded `/v1/vulns/{id}` requests.
 - Bind hydrated advisory evidence into reports for offline verification.
+- Replay version 2 predecessor evidence across lock changes and reject
+  unverifiable legacy version downgrades.
+- Bound the complete advisory-hydration fanout by aggregate elapsed time.
 - Reject unconsumed OSV pagination and path-confusable advisory identifiers.
 - Read lockfiles with bounded, symlink-safe file access.
 - Accept hash-pinned PEP 508 extras and one-character versions.

@@ -30,12 +30,14 @@ or policy decision, not permission to modify an environment.
   every resolved address must be public; TLS still validates the hostname.
 - **Response:** media type, encoding, size, result cardinality, identifiers,
   timestamps, pagination, and nested collection sizes are bounded. Production
-  batch stubs are hydrated once per unique ID through the same hardened opener.
+  batch stubs are hydrated once per unique ID through the same hardened opener,
+  under an aggregate wall-clock deadline as well as count and byte limits.
 - **State:** runtime evidence must live outside every Git worktree, uses private
   permissions, rejects symlink traversal, and is written atomically.
 - **Verification:** normalized findings are regenerated offline from the retained
   batch plus every content-bound hydrated advisory, then compared with the
-  current lock and bound predecessor.
+  current lock and bound predecessor. A version 2 predecessor is replayed from
+  its own retained package inventory even when the lock changed.
 
 ## Supported lock grammar
 
@@ -59,4 +61,7 @@ new inventory cannot pass silently. Version 2 also records package additions,
 upgrades, and removals. Advisory identity is still compared with the bound
 predecessor, so unchanged findings on untouched packages are not mislabeled as
 new. A version 1 predecessor remains readable; its package delta is explicitly
-marked incomplete because version 1 did not retain the package list.
+marked incomplete because version 1 did not retain the package list. It can be
+migrated only while the lock is unchanged; a simultaneous lock change fails
+closed because version 1 lacks the ordered package inventory needed to replay
+its evidence.
