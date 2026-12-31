@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="420" viewBox="0 0 1200 420" role="img" aria-labelledby="title desc">
   <title id="title">OSV Threat Delta</title>
-  <desc id="desc">A radar-like dependency graph showing verified changes emerging from a pinned software inventory.</desc>
+  <desc id="desc">A radar-like dependency graph showing verified changes emerging from a pinned software inventory. Decorative illustration, not measured data.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#08120f"/>
@@ -21,7 +21,7 @@
   </defs>
   <rect width="1200" height="420" rx="28" fill="url(#bg)"/>
   <rect width="1200" height="420" rx="28" fill="url(#grid)"/>
-  <g transform="translate(760 210)">
+  <g transform="translate(891 210)">
     <circle r="146" fill="none" stroke="#6ce5a1" stroke-opacity=".12"/>
     <circle r="104" fill="none" stroke="#6ce5a1" stroke-opacity=".18"/>
     <circle r="62" fill="none" stroke="#6ce5a1" stroke-opacity=".26"/>
@@ -37,13 +37,13 @@
   </g>
   <g transform="translate(72 85)">
     <text x="0" y="0" fill="#d9ff7a" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="700" letter-spacing="3">EVIDENCE, NOT ALARMISM</text>
-    <text x="0" y="72" fill="#f3f7ee" font-family="Georgia, 'Times New Roman', serif" font-size="64" font-weight="700">OSV Threat Delta</text>
+    <text x="0" y="72" fill="#f3f7ee" font-family="Georgia, 'Times New Roman', serif" font-size="58" font-weight="700">OSV Threat Delta</text>
     <text x="0" y="119" fill="#a9c6b7" font-family="ui-sans-serif, system-ui, sans-serif" font-size="24">Know what changed. Verify what was reported.</text>
     <g transform="translate(0 170)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16">
       <rect width="198" height="42" rx="21" fill="#d9ff7a"/>
       <text x="22" y="27" fill="#0b1712" font-weight="700">ZERO RUNTIME DEPS</text>
       <rect x="214" width="188" height="42" rx="21" fill="none" stroke="#6ce5a1"/>
-      <text x="236" y="27" fill="#cce9d9">TAMPER-EVIDENT</text>
+      <text x="236" y="27" fill="#cce9d9">HASH-PINNED</text>
     </g>
   </g>
 </svg>
